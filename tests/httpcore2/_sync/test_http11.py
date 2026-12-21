@@ -346,3 +346,74 @@ def test_http11_header_sub_100kb() -> None:
         response = conn.request("GET", "https://example.com/")
         assert response.status == 200
         assert response.content == b""
+
+
+
+@pytest.mark.parametrize("read_body", [False, True])
+def test_http11_retry_response_close(read_body: bool) -> None:
+    """
+    Failed response cleanup can be retried; successful cleanup is idempotent.
+    """
+    close_attempts = 0
+
+    def trace(name: str, info: dict[str, object]) -> None:
+        nonlocal close_attempts
+        if name == "http11.response_closed.started":
+            close_attempts += 1
+            if close_attempts == 1:
+                raise RuntimeError("Interrupted cleanup")
+
+    origin = httpcore2.Origin(b"http", b"example.com", 80)
+    stream = httpcore2.MockStream([b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx"])
+    with httpcore2.HTTP11Connection(origin, stream) as conn:
+        request = httpcore2.Request(
+            "GET",
+            "http://example.com",
+            headers={"Host": "example.com"},
+            extensions={"trace": trace},
+        )
+        response = conn.handle_request(request)
+        if read_body:
+            assert response.read() == b"x"
+        with pytest.raises(RuntimeError, match="Interrupted cleanup"):
+            response.close()
+        response.close()
+        response.close()
+        assert close_attempts == 2
+        assert conn.is_idle() == read_body
+        assert conn.is_closed() == (not read_body)
+
+
+
+def test_http11_response_close_not_retried_after_cleanup() -> None:
+    """
+    A failure after cleanup completed must not let a later close tear down
+    a connection that has already been returned to the idle state.
+    """
+    close_attempts = 0
+
+    def trace(name: str, info: dict[str, object]) -> None:
+        nonlocal close_attempts
+        if name == "http11.response_closed.started":
+            close_attempts += 1
+        if name == "http11.response_closed.complete":
+            raise RuntimeError("Interrupted after cleanup")
+
+    origin = httpcore2.Origin(b"http", b"example.com", 80)
+    stream = httpcore2.MockStream([b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx"])
+    with httpcore2.HTTP11Connection(origin, stream) as conn:
+        request = httpcore2.Request(
+            "GET",
+            "http://example.com",
+            headers={"Host": "example.com"},
+            extensions={"trace": trace},
+        )
+        response = conn.handle_request(request)
+        assert response.read() == b"x"
+        with pytest.raises(RuntimeError, match="Interrupted after cleanup"):
+            response.close()
+        assert conn.is_idle()
+        response.close()
+        assert close_attempts == 1
+        assert conn.is_idle()
+        assert not conn.is_closed()

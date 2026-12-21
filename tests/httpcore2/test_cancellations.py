@@ -428,3 +428,83 @@ async def test_h2_timeout_during_response() -> None:
 
         assert not conn.is_closed()
         assert conn.is_idle()
+
+
+@pytest.mark.parametrize("cancel_during", ["state_lock", "network_close"])
+def test_http11_double_cancel_releases_connection(cancel_during: str) -> None:
+    """
+    A second cancellation during HTTP/1.1 response cleanup must not leave
+    the connection checked out of the pool.
+    """
+    import asyncio
+
+    async def run() -> None:
+        reading = asyncio.Event()
+        closing = asyncio.Event()
+        never = asyncio.Event()
+
+        class Stream(httpcore2.AsyncMockStream):
+            async def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+                if not self._buffer:
+                    reading.set()
+                    await never.wait()
+                return await super().read(max_bytes, timeout)
+
+            async def aclose(self) -> None:
+                if cancel_during == "network_close" and not closing.is_set():
+                    closing.set()
+                    await never.wait()
+                await super().aclose()
+
+        streams: list[Stream] = []
+
+        class Backend(httpcore2.AsyncMockBackend):
+            async def connect_tcp(self, *args: Any, **kwargs: Any) -> httpcore2.AsyncNetworkStream:
+                stream = Stream([b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nx"])
+                streams.append(stream)
+                return stream
+
+        async def trace(name: str, info: dict[str, Any]) -> None:
+            if cancel_during == "state_lock" and name == "http11.response_closed.started":
+                closing.set()
+
+        async with httpcore2.AsyncConnectionPool(network_backend=Backend([]), max_connections=1) as pool:
+
+            async def consume() -> None:
+                async with pool.stream("GET", "http://example.com", extensions={"trace": trace}) as response:
+                    async for _ in response.aiter_stream():
+                        pass
+
+            task = asyncio.create_task(consume())
+            await asyncio.wait_for(reading.wait(), 1)
+            pooled_connection = pool.connections[0]
+            assert isinstance(pooled_connection, httpcore2.AsyncHTTPConnection)
+            connection = pooled_connection._connection
+            assert isinstance(connection, httpcore2.AsyncHTTP11Connection)
+            lock = connection._state_lock
+            if cancel_during == "state_lock":
+                await lock.__aenter__()
+            try:
+                task.cancel()
+                await asyncio.wait_for(closing.wait(), 1)
+                task.cancel()
+                # Deliver the second cancellation while cleanup is blocked.
+                await asyncio.sleep(0)
+            finally:
+                if cancel_during == "state_lock":
+                    await lock.__aexit__(None, None, None)
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, 1)
+
+            assert connection.is_closed()
+            assert streams[0]._closed
+            assert not pool.connections
+            assert not pool._requests
+
+            # The single pool slot must be free for another request.
+            async with pool.stream("GET", "http://example.com", extensions={"timeout": {"pool": 0.1}}) as response:
+                assert response.status == 200
+            assert not pool.connections
+            assert streams[1]._closed
+
+    asyncio.run(run())

@@ -319,8 +319,16 @@ class HTTP11ConnectionByteStream:
     async def aclose(self) -> None:
         if not self._closed:
             self._closed = True
-            async with Trace("response_closed", logger, self._request):
-                await self._connection._response_closed()
+            cleaned_up = False
+            try:
+                async with Trace("response_closed", logger, self._request):
+                    await self._connection._response_closed()
+                    cleaned_up = True
+            except BaseException:
+                # Allow the caller to retry cleanup if it was interrupted.
+                if not cleaned_up:
+                    self._closed = False
+                raise
 
 
 class AsyncHTTP11UpgradeStream(AsyncNetworkStream):
